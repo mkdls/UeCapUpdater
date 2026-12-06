@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light dark" />
     <title>Pixel Uecapa pb Editor</title>
     <script src="protobuf.min.js"></script>
-    <script src="jszip.min.js"></script>
+	<script src="jszip.min.js"></script>
     <style>
         :root {
             --md-bg: #121212;
@@ -396,9 +396,8 @@
 		/* 6. Welcome Screen */
         #welcomeScreen {
             display: flex; flex-direction: column; align-items: center; justify-content: center;
-            position: fixed; top: 0; left: 0; right: 0; bottom: 0;
-            background-color: var(--md-bg);
-            z-index: 5000;
+            height: 100vh; width: 100vw; background-color: var(--md-bg);
+            position: fixed; top: 0; left: 0; z-index: 5000;
         }
         .welcome-card {
             background-color: var(--md-surface); padding: 40px 32px; border-radius: 24px;
@@ -600,17 +599,17 @@
 
     function decodeBase64ToBytes(base64Str) {
         const binaryString = atob(base64Str);
-        return new Uint8Array([...binaryString].map(char => char.charCodeAt(0)));
+        const bytes = new Uint8Array(binaryString.length);
+        for (let index = 0; index < bytes.length; index++) bytes[index] = binaryString.charCodeAt(index);
+        return bytes;
     }
 
-    function processDecodedMessage(obj) {
-        for (let key in obj) {
-            if (typeof obj[key] === "string" && obj[key].match(/^[A-Za-z0-9+/=]+$/)) {
-                try { obj[key] = Array.from(decodeBase64ToBytes(obj[key])); } catch (e) {}
-            } else if (typeof obj[key] === "object" && obj[key] !== null) {
-                processDecodedMessage(obj[key]);
-            }
+    function bytesToBase64(bytes) {
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += 8192) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
         }
+        return btoa(binary);
     }
 
     window.onmousedown = function(event) {
@@ -687,19 +686,19 @@
     function restoreIntegrityCookie() {
         let integrity = getCookie("storedintegrity");
         let filename = getCookie("storedfilename");
-        if (integrity) {
-            decodedData.unknown = integrity;
+        if (integrity && /^\d+$/.test(integrity) && Number(integrity) <= 0xFFFFFFFF) {
+            decodedData.unknown = Number(integrity);
             originalFilename = filename;
             document.getElementById("integrityField").value = integrity;
             document.getElementById("filenameInput").value = filename;
+            generateTable(decodedData);
         }
     }
 
     function copyCombo(realGroupIndex, localComboIndex) {
         let groupToCopy = decodedData.ComboGroups[realGroupIndex];
         let comboToCopy = groupToCopy.combo[localComboIndex];
-        let comboHeaderToCopy = groupToCopy.comboHeader;
-        let newComboHeader = JSON.parse(JSON.stringify(comboHeaderToCopy));
+        const newComboHeader = { ...groupToCopy.comboHeader };
         let newCombo = JSON.parse(JSON.stringify(comboToCopy));
         newCombo.cc.forEach((ccItem) => {
             if(ccItem.dlFeaturePerCCIds && typeof ccItem.dlFeaturePerCCIds === 'object') {
@@ -716,25 +715,21 @@
     }
 
     function updateBand(realGroupIndex, localComboIndex, ccIndex, newValue) {
-        let oldBand = decodedData.ComboGroups[realGroupIndex].combo[localComboIndex].cc[ccIndex].band;
-        let newBandData = bandParseStr(newValue);
-        let newBand = newBandData.band;
-        let count = newBandData.bwClassDL;
-        let oldIsNR = oldBand > 10000;
-        let newIsNR = newBand > 10000;
-        let bandTypeChanged = oldIsNR !== newIsNR;
-        let ccItem = decodedData.ComboGroups[realGroupIndex].combo[localComboIndex].cc[ccIndex];
-        ccItem.band = Number(newBand);
-        ccItem.bwClassDL = count;
-        if (bandTypeChanged) {
-            delete ccItem.dlFeaturePerCCIds;
-            delete ccItem.ulFeaturePerCCIds;
-            ccItem.dlFeatureIndex = 0;
-            ccItem.ulFeatureIndex = 0;
-            ccItem.bwClassUL = 0;
-            if (newIsNR) {
-                ccItem.dlFeaturePerCCIds = new Uint8Array(0);
-                ccItem.ulFeaturePerCCIds = new Uint8Array(0);
+        const cc = decodedData.ComboGroups[realGroupIndex].combo[localComboIndex].cc;
+        const previous = cc[ccIndex];
+        const input = newValue.trim();
+        const { band, bwClassDL } = bandParseStr(input);
+        if (!/^[bn]?[1-9]\d{0,3}[a-z]?$/i.test(input)) {
+            showAlert("Invalid band", "Enter a band such as b3, n78 or n257.");
+        } else if (band !== previous.band) {
+            cc[ccIndex] = { band, bwClassDL: 0, bwClassUL: 0, dlFeatureIndex: 0, ulFeatureIndex: 0 };
+            showAlert("Set new features", "The band changed. Configure its new DL and UL feature sets before exporting.");
+        } else if (bwClassDL && bwClassDL !== previous.bwClassDL) {
+            const lteTwoCc = band < 10000 && previous.dlFeaturePerCCIds?.length === 2;
+            if (lteTwoCc && (bwClassDL === 3 || (bwClassDL === 2 && isAllowedLteClassB(previous)))) {
+                previous.bwClassDL = bwClassDL;
+            } else {
+                showAlert("Change feature sets first", "Adjust the per-carrier DL features to change this bandwidth class.");
             }
         }
         generateTable(decodedData);
@@ -755,7 +750,9 @@
     function generateTable(decodedData) {
         try {
             if (!decodedData || !decodedData.ComboGroups) return;
-            filteredGroups = applyBandFilter(decodedData.ComboGroups);
+            const activeBandFilter = parseBandFilter(bandFilter);
+            filteredGroups = decodedData.ComboGroups.filter(group =>
+                group.combo.some(combo => matchesBandFilter(combo, activeBandFilter)));
             let totalRows = filteredGroups.length;
             let totalPages = Math.ceil(totalRows / rowsPerPage);
             let start = (currentPage - 1) * rowsPerPage;
@@ -764,20 +761,20 @@
             let integrityVal = decodedData.unknown !== undefined ? decodedData.unknown : '';
             let tableHTML = `<div class="binarypbInfo">
                 <span>ID: ${decodedData.id} | Ver: ${decodedData.version}</span>
-                <span>Integrity: <input type="text" id="integrityField" value="${integrityVal}" size="${Math.max(integrityVal.toString().length, 6)}" oninput="decodedData.unknown = this.value; this.size = Math.max(this.value.length, 6);">
+                <span>Integrity: <input type="text" inputmode="numeric" id="integrityField" value="${integrityVal}" size="${Math.max(integrityVal.toString().length, 6)}" onchange="updateIntegrity(this.value);">
                 ${integrityCookieStoreButtons()}</span>
                 <span id="infoFeatureSets">FeatureSets:
                     <button title="Add custom DL/UL feature sets" class="btn-copy" onclick="showCustomFeatureModal()">Add</button>
                     <button title="Edit available FeatureSets" class="btn-json" id="editFeatureSetsBtn" onclick="editFeatureSets(1)">JSON</button>
                 </span>
                 <span id="infoPatches">Patches:
-                    <button id="bitMaskToggleBtn" onclick="toggleBitMask()">Apply BM 65k patch</button>
-                    <button id="toggleIntegrityBtn" onclick="toggleIntegrity()">Integrity ${decodedData.hasOwnProperty('unknown') ? "OFF" : "ON"}</button>
+                    <button id="bitMaskToggleBtn" onclick="toggleBitMask()">${bitMaskBackup ? "Restore BitMasks" : "Apply BM 65k patch"}</button>
+                    <button id="toggleIntegrityBtn" onclick="toggleIntegrity()">${Object.hasOwn(decodedData, "unknown") ? "Remove Integrity" : "Restore Integrity"}</button>
                 </span>
             </div>
             <table class="main-table">
                 <tr>
-                    <th><button onclick="addNewComboToFirstGroup()">+ Add Combo</button> Filtered Combos: ${countCombos(filteredGroups)}/${countCombos(decodedData.ComboGroups)}</th>
+                    <th><button onclick="addNewComboToFirstGroup()">+ Add Combo</button> Filtered Combos: ${filteredGroups.reduce((total, group) => total + group.combo.filter(combo => matchesBandFilter(combo, activeBandFilter)).length, 0)}/${countCombos(decodedData.ComboGroups)}</th>
                 </tr>`;
 
             if (currentPage > totalPages) { currentPage = 1; start = 0; end = rowsPerPage; }
@@ -789,10 +786,12 @@
                 let realGroupIndex = globalIndexMap[start + localGroupIndex];
 
                 group.combo.forEach((combo, localComboIndex) => {
-                    let bcsNrVal = parseBcs(group.comboHeader.bcsNr);
-                    let bcsIntraVal = parseBcs(group.comboHeader.bcsIntraEndc);
-                    let bcsEutraVal = parseBcs(group.comboHeader.bcsEutra);
-                    let intraEndcVal = group.comboHeader.intraBandEnDcSupport !== undefined ? group.comboHeader.intraBandEnDcSupport : 0;
+                    if (!matchesBandFilter(combo, activeBandFilter)) return;
+                    const header = group.comboHeader ?? {};
+                    let bcsNrVal = parseBcs(header.bcsNr);
+                    let bcsIntraVal = parseBcs(header.bcsIntraEndc);
+                    let bcsEutraVal = parseBcs(header.bcsEutra);
+                    let intraEndcVal = header.intraBandEnDcSupport ?? 0;
 
                     let innerTableHTML = `<div class="horizontal-scroll">
                         <div class="groupheader">
@@ -801,8 +800,8 @@
                             <span>bcsEutra:</span><input type="text" name="bcsEutra" size="${Math.max(bcsEutraVal.toString().length, 4)}" value="${bcsEutraVal}" oninput="updateBcs(${realGroupIndex},this.value,'bcsEutra'); this.size = Math.max(this.value.length, 4);">
                             <span>powerClass:</span>
                             <select name="powerClass" onchange="updateComboHeader(${realGroupIndex},this.value,'powerClass')">
-                                <option value="0" ${Number(group.comboHeader.powerClass) === 0 ? "selected" : ""}>0 (Default)</option>
-                                <option value="1" ${Number(group.comboHeader.powerClass) === 1 ? "selected" : ""}>1 (Force PC2)</option>
+                                <option value="0" ${Number(header.powerClass) === 0 ? "selected" : ""}>0 (Default)</option>
+                                <option value="1" ${Number(header.powerClass) === 1 ? "selected" : ""}>1 (Force PC2)</option>
                             </select>
                             <span>intraEndc:</span><input type="text" name="intraBandEnDcSupport" size="${Math.max(intraEndcVal.toString().length, 2)}" value="${intraEndcVal}" oninput="updateComboHeader(${realGroupIndex},this.value,'intraBandEnDcSupport'); this.size = Math.max(this.value.length, 2);">
                         </div>
@@ -861,7 +860,7 @@
                             ulFeaturePerCCIdsHTML += '</div>';
                         } else if (ran === 1) {
                             const dlKeys = Object.keys(ccItem.dlFeaturePerCCIds || {});
-                            let mimoList = ["None", "4x4", "2x2", "4+2", "2+2"];
+                            let mimoList = ["None", "2x2", "4x4", "4+2", "2+2"];
                             dlFeaturePerCCIdsHTML += '<div style="display:flex; gap:4px; align-items:center; white-space:nowrap;">';
                             if (dlKeys.length > 0) {
                                 dlFeaturePerCCIdsHTML += `
@@ -905,6 +904,7 @@
                         <td class="buttons">
                             <button title="Edit this combo in json" class="btn-json" onclick="showJSON(${realGroupIndex}, ${localComboIndex})">JSON</button>
                             <button title="Copy this combo" class="btn-copy" onclick="copyCombo(${realGroupIndex}, ${localComboIndex})">Copy</button>
+                            <button title="Use this combination’s header and BitMask in Batch Gen" class="btn-copy" onclick="useBatchHeader(${realGroupIndex}, ${localComboIndex})">Batch Header</button>
                             <button title="Remove this combo" class="btn-rem" onclick="removeCombo(${realGroupIndex}, ${localComboIndex})">Remove</button>
                         </td>
                     </tr>`;
@@ -932,9 +932,10 @@
     }
 
     function updateBcs(realGroupIndex, indexes, type, length = 32) {
+        const header = decodedData.ComboGroups[realGroupIndex].comboHeader ??= {};
         if (typeof indexes === "string") {
             if (indexes.trim().toLowerCase() === "all") {
-                decodedData.ComboGroups[realGroupIndex].comboHeader[type] = 0xFFFFFFFF;
+                header[type] = 0xFFFFFFFF;
                 return;
             }
             indexes = indexes.split(",").map(num => parseInt(num.trim(), 10));
@@ -943,13 +944,14 @@
         let binaryArray = new Array(length).fill("0");
         indexes.forEach(index => { if (!isNaN(index) && index < length) binaryArray[index] = "1"; });
         let value = parseInt(binaryArray.join(""), 2);
-        decodedData.ComboGroups[realGroupIndex].comboHeader[type] = value;
+        header[type] = value;
     }
 
     function updateComboHeader(realGroupIndex, value, field) {
         let numValue = parseInt(value, 10);
         if (isNaN(numValue)) numValue = 0;
-        decodedData.ComboGroups[realGroupIndex].comboHeader[field] = numValue;
+        const header = decodedData.ComboGroups[realGroupIndex].comboHeader ??= {};
+        header[field] = numValue;
     }
 
     const lteClassBBands = new Set([3, 5, 7, 8, 12, 27, 48, 66]);
@@ -957,24 +959,22 @@
     function isAllowedLteClassB(featureObj) { return featureObj.band <= 10000 && lteClassBBands.has(Number(featureObj.band)); }
 
     function parseLteFeatureIndex({ FeatureIndex = null, mimo = null, count = null, ran }) {
-        count === 3 && (count = 2);
         if (FeatureIndex !== null) {
+            if (!FeatureIndex) return { mimo: 0, count: 0 };
             if (ran === 1) {
-                if (FeatureIndex === 0) return { mimo: 0, count: 0 };
-                count = Math.ceil(FeatureIndex / 2);
+                count = FeatureIndex <= 6 ? Math.min(2, Math.ceil(FeatureIndex / 2)) : Math.ceil(FeatureIndex / 2) - 1;
                 if (FeatureIndex === 5) mimo = 3;
                 else if (FeatureIndex === 6) mimo = 4;
                 else mimo = FeatureIndex % 2 === 0 ? 2 : 1;
             } else if (ran === 2) {
                 mimo = (FeatureIndex === 1) ? 1 : 2;
-                count = (FeatureIndex === 0) ? 0 : count;
             }
         } else if (mimo !== null && count !== null) {
+            if (count === 0 || mimo === 0) return { FeatureIndex: 0 };
             if (ran === 1) {
-                if (mimo === 0 && count === 0) return { FeatureIndex: 0 };
                 if (mimo === 3 && count === 2) return { FeatureIndex: 5 };
                 if (mimo === 4 && count === 2) return { FeatureIndex: 6 };
-                FeatureIndex = (count - 1) * 2 + (mimo === 2 ? 2 : 1);
+                FeatureIndex = (count > 2 ? count : count - 1) * 2 + (mimo === 2 ? 2 : 1);
             } else if (ran === 2) {
                 (count > 0) ? FeatureIndex = mimo : FeatureIndex = 0;
             }
@@ -1034,24 +1034,20 @@
         generateTable(decodedData);
     });
 
-    function applyBandFilter(comboGroups) {
-        try {
-            if (!bandFilter || typeof bandFilter !== 'string') return comboGroups;
-            let filterText = bandFilter.replace(/\s+/g, "").replace(/\+$/, "");
-            if (!filterText) return comboGroups;
-            let filterBands = filterText.split("+").map(band => bandParseStr(band)).filter(b => b && b.band);
-            if (filterBands.length === 0) return comboGroups;
-            return comboGroups.filter(group =>
-                group.combo.some(combo => {
-                    return filterBands.every(filterBand =>
-                        combo.cc.some(ccItem =>
-                            ccItem.band === filterBand.band &&
-                            (filterBand.bwClassDL === 0 || ccItem.bwClassDL === filterBand.bwClassDL)
-                        )
-                    );
-                })
-            );
-        } catch (e) { console.error(e); return comboGroups; }
+    function parseBandFilter(filter) {
+        return filter.replace(/\s+/g, "").split("+").map(bandParseStr)
+            .filter(entry => entry.band).sort((a, b) => Boolean(b.bwClassDL) - Boolean(a.bwClassDL));
+    }
+
+    function matchesBandFilter(combo, filterBands) {
+        const used = new Set();
+        return filterBands.every(filterBand => {
+            const index = combo.cc.findIndex((cc, i) => !used.has(i) && cc.band === filterBand.band &&
+                (!filterBand.bwClassDL || cc.bwClassDL === filterBand.bwClassDL));
+            if (index < 0) return false;
+            used.add(index);
+            return true;
+        });
     }
 
     function updatePaginationControls(totalPages) {
@@ -1112,14 +1108,10 @@
                 featureObj[feature][key] = Math.max(newValue, 0);
             } else { featureObj[featureType] = newValue; }
         } else if (ran > 0) {
-            if (featureType === 0) {
-                FeatureIndex = parseLteFeatureIndex( {mimo: newValue, count: featureObj.bwClassDL, ran: 1}).FeatureIndex;
-                featureObj.dlFeatureIndex = FeatureIndex;
-            }
-            if (featureType === 1) {
-                FeatureIndex = parseLteFeatureIndex( {mimo: newValue, count: featureObj.bwClassUL, ran: 2}).FeatureIndex;
-                featureObj.ulFeatureIndex = FeatureIndex;
-            }
+            const direction = featureType === 0 ? "dl" : "ul";
+            featureObj[`${direction}FeatureIndex`] = parseLteFeatureIndex({
+                mimo: newValue, count: featureObj[`${direction}FeaturePerCCIds`]?.length ?? 0, ran
+            }).FeatureIndex;
         }
         updateDependentValues(featureObj, ran);
         generateTable(decodedData);
@@ -1180,6 +1172,11 @@
         const ulFeatureIds = featureObj.ulFeaturePerCCIds ? Array.from(featureObj.ulFeaturePerCCIds) : [];
         let dlFeatureCount = dlFeatureIds.length;
         let ulFeatureCount = ulFeatureIds.length;
+        if (ran > 0) {
+            updateLteFeature(featureObj, "dl", dlFeatureCount, 1);
+            updateLteFeature(featureObj, "ul", ulFeatureCount, 2);
+            return;
+        }
         let dlFeatureId = dlFeatureCount > 0 ? dlFeatureIds[0] : 0;
         let ulFeatureId = ulFeatureCount > 0 ? ulFeatureIds[0] : 0;
 
@@ -1187,17 +1184,8 @@
         let dlMaxBw = decodedData.dlFeaturePerCCList?.[dlFeatureId - 1]?.maxBw || 0;
         let maxMimoCb = decodedData.ulFeaturePerCCList?.[ulFeatureId - 1]?.maxMimoCb || 0;
 
-        const useConsecutiveLteClasses = ran > 0 && isAllowedLteClassB(featureObj);
-
-        // Pass corresponding Feature IDs and Feature List
-        const calculatedDlClass = calculateNrBandwidthClass(dlFeatureIds, decodedData.dlFeaturePerCCList);
-        featureObj.bwClassDL = useConsecutiveLteClasses ? dlFeatureCount : calculatedDlClass;
-
-        // During UL calculation, pass DL's maxBw and maxScs as fallback to ensure correct mmWave UL classification
-        const calculatedUlClass = calculateNrBandwidthClass(ulFeatureIds, decodedData.ulFeaturePerCCList, dlMaxBw, dlMaxScs);
-
-        const useConsecutiveLteUlClasses = useConsecutiveLteClasses && featureObj.bwClassDL === 2;
-        featureObj.bwClassUL = useConsecutiveLteUlClasses ? ulFeatureCount : calculatedUlClass;
+        featureObj.bwClassDL = calculateNrBandwidthClass(dlFeatureIds, decodedData.dlFeaturePerCCList);
+        featureObj.bwClassUL = calculateNrBandwidthClass(ulFeatureIds, decodedData.ulFeaturePerCCList, dlMaxBw, dlMaxScs);
 
         if (dlMaxScs !== 0) {
             featureObj.dlFeatureIndex = (dlMaxScs >= 4) ? 2 : 1;
@@ -1206,18 +1194,18 @@
         }
         if (dlFeatureCount === 0) featureObj.dlFeatureIndex = 0;
 
-        if (ran === 0) {
-            featureObj.ulFeatureIndex = (maxMimoCb === 2) ? 2 : (ulFeatureCount > 0 ? 1 : 0);
-        }
-        if (ran === 1) {
-            mimo = parseLteFeatureIndex( {FeatureIndex: featureObj.dlFeatureIndex, ran: 1}).mimo;
-            FeatureIndex = parseLteFeatureIndex( { mimo: mimo, count: featureObj.bwClassDL, ran: 1}).FeatureIndex;
-            featureObj.dlFeatureIndex = FeatureIndex;
-        } else if (ran === 2) {
-            mimo = parseLteFeatureIndex( {FeatureIndex: featureObj.ulFeatureIndex, ran: 2}).mimo;
-            FeatureIndex = parseLteFeatureIndex( { mimo: mimo, count: featureObj.bwClassUL, ran: 2}).FeatureIndex;
-            featureObj.ulFeatureIndex = FeatureIndex;
-        }
+        featureObj.ulFeatureIndex = maxMimoCb === 2 ? 2 : (ulFeatureCount > 0 ? 1 : 0);
+    }
+
+    function updateLteFeature(cc, direction, count, ran) {
+        const bw = "bwClass" + direction.toUpperCase();
+        const index = direction + "FeatureIndex";
+        const previous = parseLteFeatureIndex({ FeatureIndex: cc[index] || 0, ran }).mimo;
+        const mimo = previous > 2 && count !== 2 ? 1 : (previous || (ran === 1 ? 1 : 2));
+        if (count < 2) cc[bw] = count;
+        else if (count > 2) cc[bw] = count + 1;
+        else if (cc[bw] !== 3) cc[bw] = isAllowedLteClassB(cc) ? 2 : 3;
+        cc[index] = parseLteFeatureIndex({ mimo, count, ran }).FeatureIndex;
     }
 
     function addFeaturePerCCId(groupIndex, comboIndex, ccIndex, featureType, ran) {
@@ -1259,36 +1247,50 @@
         generateTable(decodedData);
     }
 
-    let bitMaskToggled = false;
+    let bitMaskBackup = null;
     function toggleBitMask() {
-        bitMaskToggled = !bitMaskToggled;
-        decodedData.ComboGroups.forEach(group => {
-            group.combo.forEach(combo => {
-                if (combo.hasOwnProperty("bitMask")) combo.bitMask = bitMaskToggled ? 65535 : 0;
-            });
-        });
-        setTimeout(() => {
-            let button = document.getElementById("bitMaskToggleBtn");
-            if (button) button.textContent = bitMaskToggled ? "Apply BM 0 patch" : "Apply BM 65k patch";
-        }, 10);
+        if (bitMaskBackup) {
+            for (const [combo, originalMask] of bitMaskBackup) {
+                if (combo.bitMask === 65535) combo.bitMask = originalMask;
+            }
+            bitMaskBackup = null;
+        } else {
+            bitMaskBackup = new Map();
+            for (const { combo } of decodedData.ComboGroups) {
+                for (const item of combo) {
+                    if (!Object.hasOwn(item, "bitMask")) continue;
+                    bitMaskBackup.set(item, item.bitMask);
+                    item.bitMask = 65535;
+                }
+            }
+        }
         generateTable(decodedData);
     }
 
-    let integrityToggled = false;
+    let integrityBackup;
     function toggleIntegrity() {
-        integrityToggled = !integrityToggled;
-        if (decodedData.hasOwnProperty('unknown')) {
+        if (Object.hasOwn(decodedData, "unknown")) {
+            integrityBackup = decodedData.unknown;
             delete decodedData.unknown;
+        } else if (integrityBackup !== undefined) {
+            decodedData.unknown = integrityBackup;
         } else {
-            decodedData.unknown = 750569868;
+            showAlert("No Integrity value", "Enter the intended unsigned integer in the Integrity field.");
         }
-        setTimeout(() => {
-            let button = document.getElementById("toggleIntegrityBtn");
-            if (button) {
-                if (decodedData.hasOwnProperty('unknown')) button.textContent = "Integrity OFF";
-                else button.textContent = "Integrity ON";
-            }
-        }, 10);
+        generateTable(decodedData);
+    }
+
+    function updateIntegrity(raw) {
+        const value = raw.trim();
+        if (value === "") {
+            if (Object.hasOwn(decodedData, "unknown")) toggleIntegrity();
+            return;
+        }
+        if (!/^\d+$/.test(value) || Number(value) > 0xFFFFFFFF) {
+            showAlert("Invalid Integrity", "Enter an unsigned 32-bit integer.");
+        } else {
+            decodedData.unknown = Number(value);
+        }
         generateTable(decodedData);
     }
 
@@ -1307,6 +1309,50 @@
             }
         }
         return copy;
+    }
+
+    function stableJson(value) {
+        return JSON.stringify(cleanForJson(value), (_, item) =>
+            item && typeof item === "object" && !Array.isArray(item)
+                ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
+                : item);
+    }
+
+    function replaceFeatureList(direction, updated) {
+        const field = direction + "FeaturePerCCList";
+        const idField = direction + "FeaturePerCCIds";
+        const type = root.lookupType(direction === "dl" ? "ShannonFeatureSetDlPerCCNr" : "ShannonFeatureSetUlPerCCNr");
+        if (!Array.isArray(updated) || updated.length > 255 ||
+            updated.some(item => !item || typeof item !== "object" || Array.isArray(item) ||
+                Object.keys(item).some(key => !type.fields[key]) || type.verify(item))) {
+            throw new Error("Enter a feature list with up to 255 valid entries.");
+        }
+        const previous = decodedData[field];
+        const incoming = updated.map(stableJson);
+        const oldKeys = previous.map(stableJson);
+        const moved = oldKeys.some((key, index) => key !== incoming[index] && incoming.includes(key));
+        const allowInPlace = previous.length === updated.length && !moved;
+        const remap = oldKeys.map((key, index) => {
+            if (allowInPlace || incoming[index] === key) return index + 1;
+            return incoming.indexOf(key) + 1;
+        });
+        const changes = [];
+        for (const group of decodedData.ComboGroups) {
+            for (const combo of group.combo) {
+                for (const cc of combo.cc) {
+                    if (cc.band <= 10000 || !cc[idField]?.length) continue;
+                    const ids = Array.from(cc[idField], id => {
+                        if (!id) return id;
+                        const nextId = remap[id - 1];
+                        if (!nextId) throw new Error(`Feature ID ${id} is still used by n${cc.band - 10000}.`);
+                        return nextId;
+                    });
+                    changes.push([cc, Uint8Array.from(ids)]);
+                }
+            }
+        }
+        decodedData[field] = updated;
+        for (const [cc, ids] of changes) cc[idField] = ids;
     }
 
     function editFeatureSets(direction) {
@@ -1330,18 +1376,17 @@
         document.getElementById("savebtn").onclick = function() {
             try {
                 let editedFS = JSON.parse(jOut.value);
-                if (direction === 1) decodedData.dlFeaturePerCCList = editedFS;
-                else if (direction === 2) decodedData.ulFeaturePerCCList = editedFS;
+                replaceFeatureList(direction === 1 ? "dl" : "ul", editedFS);
                 document.getElementById("jsonModal").style.display = "none";
                 generateTable(decodedData);
-            } catch (e) { showAlert("Error", "Invalid JSON format"); }
+            } catch (e) { showAlert("Invalid feature list", e.message); }
         }
     }
 
     function showJSON(realGroupIndex, localComboIndex) {
         let group = decodedData.ComboGroups[realGroupIndex];
         let combo = group.combo[localComboIndex];
-        let comboheader = group.comboHeader;
+        let comboheader = group.comboHeader ?? {};
 
         const jOut = document.getElementById("jsonOutput");
         const jHOut = document.getElementById("jsonheaderOutput");
@@ -1357,23 +1402,33 @@
             try {
                 let editedCombo = JSON.parse(jOut.value);
                 let editedComboHeader = JSON.parse(jHOut.value);
-                if (!editedCombo.cc) editedCombo.cc = [];
-                editedCombo.cc.forEach((ccItem) => {
-                    if (ccItem.dlFeaturePerCCIds && typeof ccItem.dlFeaturePerCCIds === 'object') {
-                        const dlValues = Object.values(ccItem.dlFeaturePerCCIds);
-                        ccItem.dlFeaturePerCCIds = new Uint8Array(dlValues);
+                if (!Array.isArray(editedCombo?.cc) || !editedComboHeader ||
+                    typeof editedComboHeader !== "object" || Array.isArray(editedComboHeader)) {
+                    throw new Error("Enter a combination with a carrier list and a header object.");
+                }
+                for (const ccItem of editedCombo.cc) {
+                    for (const field of ["dlFeaturePerCCIds", "ulFeaturePerCCIds"]) {
+                        if (!Object.hasOwn(ccItem, field)) continue;
+                        const ids = ccItem[field];
+                        if (!Array.isArray(ids) || !ids.every(id => Number.isInteger(id) && id >= 0 && id <= 255)) {
+                            throw new Error(`${field} must be an array of integers from 0 to 255.`);
+                        }
+                        ccItem[field] = Uint8Array.from(ids);
                     }
-                    if (ccItem.ulFeaturePerCCIds && typeof ccItem.ulFeaturePerCCIds === 'object') {
-                        const ulValues = Object.values(ccItem.ulFeaturePerCCIds);
-                        ccItem.ulFeaturePerCCIds = new Uint8Array(ulValues);
-                    }
-                });
+                }
+                const error = UeCaps.verify({ ComboGroups: [{ comboHeader: editedComboHeader, combo: [editedCombo] }] });
+                if (error) throw new Error(error);
+                validateCombo(editedCombo, decodedData);
+                if (bitMaskBackup?.has(combo)) {
+                    if (editedCombo.bitMask === 65535) bitMaskBackup.set(editedCombo, bitMaskBackup.get(combo));
+                    bitMaskBackup.delete(combo);
+                }
                 group.combo[localComboIndex] = editedCombo;
                 group.comboHeader = editedComboHeader;
                 document.getElementById("jsonModal").style.display = "none";
                 generateTable(decodedData);
             } catch (error) {
-                showAlert("Error", "Please ensure the JSON is valid.");
+                showAlert("Invalid combination", error.message);
             }
         };
     }
@@ -1384,6 +1439,10 @@
 
     function addCustomDlFeature() {
         if (!decodedData.dlFeaturePerCCList) decodedData.dlFeaturePerCCList = [];
+        if (decodedData.dlFeaturePerCCList.length >= 255) {
+            showAlert("Feature list full", "The DL list already uses all 255 Feature IDs.");
+            return;
+        }
         const newFeature = {
             maxScs: parseInt(document.getElementById("dlMaxScs").value),
             maxMimo: parseInt(document.getElementById("dlMaxMimo").value),
@@ -1398,6 +1457,10 @@
 
     function addCustomUlFeature() {
         if (!decodedData.ulFeaturePerCCList) decodedData.ulFeaturePerCCList = [];
+        if (decodedData.ulFeaturePerCCList.length >= 255) {
+            showAlert("Feature list full", "The UL list already uses all 255 Feature IDs.");
+            return;
+        }
         const newFeature = {
             maxScs: parseInt(document.getElementById("ulMaxScs").value),
             maxMimoCb: parseInt(document.getElementById("ulMaxMimoCb").value),
@@ -1411,119 +1474,232 @@
         generateTable(decodedData);
     }
 
+    function validateCombo(combo, data) {
+        if (!combo.cc?.length) throw new Error("The combination has no bands.");
+        for (const cc of combo.cc) {
+            const nr = cc.band > 10000;
+            const label = nr ? "n" + (cc.band - 10000) : "B" + cc.band;
+            if (!Number.isInteger(cc.band) || cc.band < 1 || cc.band === 10000) {
+                throw new Error("The combination contains an invalid band.");
+            }
+            const dl = cc.dlFeaturePerCCIds ?? [];
+            const ul = cc.ulFeaturePerCCIds ?? [];
+            if (!dl.length) throw new Error(`${label} needs a DL feature.`);
+            if (ul.length > dl.length) throw new Error(`${label} has more UL than DL carriers.`);
+            const dlList = data.dlFeaturePerCCList;
+            const ulList = data.ulFeaturePerCCList;
+            if (nr && (Array.from(dl).some(id => !dlList[id - 1]) || Array.from(ul).some(id => !ulList[id - 1]))) {
+                throw new Error(`${label} refers to a missing NR Feature ID.`);
+            }
+            const dlFeature = nr ? dlList[dl[0] - 1] : null;
+            if (nr && mmWaveBands.has(cc.band) && !(Number(dlFeature?.maxScs) >= 4)) {
+                throw new Error(`${label} needs a DL Feature ID with FR2 subcarrier spacing.`);
+            }
+            const dlClass = nr ? calculateNrBandwidthClass(dl, dlList) : dl.length;
+            const ulClass = nr ? calculateNrBandwidthClass(ul, ulList, dlFeature?.maxBw, dlFeature?.maxScs) : ul.length;
+            const matchesLteClass = (value, count) => count < 2 ? value === count :
+                value === count + 1 || (count === 2 && value === 2 && isAllowedLteClassB(cc));
+            if (nr ? (cc.bwClassDL !== dlClass || (cc.bwClassUL ?? 0) !== ulClass) :
+                (!matchesLteClass(cc.bwClassDL, dlClass) || !matchesLteClass(cc.bwClassUL ?? 0, ulClass))) {
+                throw new Error(`${label} has a bandwidth class that conflicts with its carrier features.`);
+            }
+            if (!(cc.dlFeatureIndex > 0) || Boolean(cc.ulFeatureIndex) !== Boolean(ul.length)) {
+                throw new Error(`${label} has a DL or UL feature index that conflicts with its carrier features.`);
+            }
+        }
+    }
+
+    function findUnknownField(bytes) {
+        const reader = protobuf.Reader.create(bytes);
+        function scan(type, end, path) {
+            while (reader.pos < end) {
+                const tag = reader.uint32();
+                const field = type.fieldsById[tag >>> 3];
+                const wire = tag & 7;
+                if (!field) return `${path} field ${tag >>> 3}`;
+                const resolved = field.resolve().resolvedType;
+                const lengthDelimited = resolved?.fieldsById || field.type === "bytes";
+                if (wire !== (lengthDelimited ? 2 : 0)) return `${path}.${field.name} (wire type ${wire})`;
+                if (resolved?.fieldsById) {
+                    const size = reader.uint32();
+                    const childEnd = reader.pos + size;
+                    if (childEnd > end) throw new Error("Invalid Protobuf message length.");
+                    const unknown = scan(resolved, childEnd, `${path}.${field.name}`);
+                    if (unknown) return unknown;
+                } else {
+                    reader.skipType(wire);
+                }
+            }
+            if (reader.pos !== end) throw new Error("Invalid Protobuf field length.");
+            return null;
+        }
+        return scan(UeCaps, reader.len, "uecaps");
+    }
+
     let decodedData;
     let originalFilename;
-    document.getElementById('fileInput').addEventListener('change', function(event) {
+    let originalBinary;
+    let originalModel;
+    let originalCarriers;
+    let originalFeatures;
+    let originalUnknownField;
+    let importRequest = 0;
+    const sessionKey = "pixel-pb-editor-session";
+
+    function readUeCaps(bytes) {
+        return UeCaps.toObject(UeCaps.decode(bytes), { arrays: true });
+    }
+
+    function openEditor(bytes, filename, original = bytes) {
+        const draft = readUeCaps(bytes);
+        const unknownField = original === null ? findUnknownField(bytes) : findUnknownField(original);
+        if (original === null && unknownField) original = bytes;
+        const baseline = original === bytes ? draft : original ? readUeCaps(original) : null;
+        decodedData = draft;
+        originalFilename = filename || "default_filename";
+        originalModel = baseline ? stableJson(baseline) : null;
+        originalCarriers = baseline ? new Set(baseline.ComboGroups.flatMap(group =>
+            group.combo.map(combo => stableJson(combo.cc)))) : new Set();
+        originalFeatures = baseline ? {
+            dl: baseline.dlFeaturePerCCList.map(stableJson),
+            ul: baseline.ulFeaturePerCCList.map(stableJson)
+        } : null;
+        originalBinary = original;
+        originalUnknownField = unknownField;
+        bitMaskBackup = null;
+        integrityBackup = undefined;
+        resetBatchHeader();
+        nrIndexCache = {};
+        document.getElementById("filenameInput").value = originalFilename;
+        document.getElementById("welcomeScreen").style.display = "none";
+        document.getElementById("mainUI").style.display = "block";
+        document.getElementById("batchGenBtn").style.display = "block";
+        generateTable(decodedData);
+    }
+
+    document.getElementById("fileInput").addEventListener("change", async function(event) {
         const file = event.target.files[0];
         if (!file) return;
-        originalFilename = file.name.endsWith(".binarypb") ? file.name.slice(0, -9) : file.name;
-        document.getElementById("filenameInput").value = originalFilename || "default_filename";
-        const reader = new FileReader();
-        reader.onload = function(e) {
-            const buffer = new Uint8Array(e.target.result);
-            try {
-                // After successfully selecting the file, hide the initial screen and show the main interface
-                document.getElementById('welcomeScreen').style.display = 'none';
-                document.getElementById('mainUI').style.display = 'block';
-
-                const decodedMessage = UeCaps.decode(buffer);
-                decodedData = UeCaps.toObject(decodedMessage, { defaults: true });
-                processDecodedMessage(decodedData);
-                document.getElementById("batchGenBtn").style.display = "block";
-                generateTable(decodedData);
-                showAlert("Success", "File decoded successfully!");
-            } catch (error) {
-                document.getElementById('welcomeScreen').style.display = 'none';
-                document.getElementById('mainUI').style.display = 'block';
-                document.getElementById('tableContainer').innerHTML = "Error decoding file: " + error.message;
+        const request = ++importRequest;
+        try {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            if (request !== importRequest) return;
+            openEditor(bytes, file.name.replace(/\.binarypb$/i, ""));
+            if (originalUnknownField) {
+                showAlert("Unrecognized Protobuf field",
+                    `${originalUnknownField}. The original file can be downloaded unchanged. Edited exports are blocked to prevent data loss.`);
             }
-        };
-        reader.readAsArrayBuffer(file);
+        } catch (error) {
+            if (request === importRequest) showAlert("File could not be opened", error.message);
+        } finally {
+            if (request === importRequest) event.target.value = "";
+        }
     });
 
-    function recompileProtobuf() {
-        if (!decodedData) { showAlert("Missing Data", "No data to recompile!"); return; }
-        const message = UeCaps.fromObject(decodedData);
-        const buffer = UeCaps.encode(message).finish();
-        return new Blob([buffer], { type: "application/octet-stream" });
+    function compileBinary() {
+        if (!decodedData) throw new Error("Load a .binarypb file first.");
+        if (originalBinary && stableJson(decodedData) === originalModel) return originalBinary;
+        if (originalUnknownField) throw new Error(`Edited export would lose ${originalUnknownField}.`);
+        const error = UeCaps.verify(decodedData);
+        if (error) throw new Error(error);
+        const changedIds = {};
+        for (const direction of ["dl", "ul"]) {
+            const current = decodedData[direction + "FeaturePerCCList"];
+            const previous = originalFeatures?.[direction] ?? [];
+            changedIds[direction] = new Set();
+            for (let i = 0; i < Math.max(current.length, previous.length); i++) {
+                if (stableJson(current[i]) !== previous[i]) changedIds[direction].add(i + 1);
+            }
+        }
+        for (const group of decodedData.ComboGroups) {
+            for (const combo of group.combo) {
+                if (!originalCarriers?.has(stableJson(combo.cc)) || combo.cc.some(cc => cc.band > 10000 &&
+                    (cc.dlFeaturePerCCIds?.some(id => changedIds.dl.has(id)) ||
+                        cc.ulFeaturePerCCIds?.some(id => changedIds.ul.has(id))))) {
+                    validateCombo(combo, decodedData);
+                }
+            }
+        }
+        return UeCaps.encode(UeCaps.fromObject(decodedData)).finish();
     }
 
     function dlProtobuf() {
-            if (!decodedData) { showAlert("Missing Data", "No data to recompile!"); return; }
-            const message = UeCaps.fromObject(decodedData);
-            const buffer = UeCaps.encode(message).finish();
+        try {
+            const buffer = compileBinary();
             const filename = `mod_${originalFilename}.binarypb`;
-
             if (window.AndroidBridge) {
-                let binary = '';
-                for (let i = 0; i < buffer.byteLength; i++) {
-                    binary += String.fromCharCode(buffer[i]);
-                }
-                window.AndroidBridge.saveFile(btoa(binary), filename);
+                window.AndroidBridge.saveFile(bytesToBase64(buffer), filename);
             } else {
                 const link = document.createElement("a");
-                link.href = URL.createObjectURL(new Blob([buffer], { type: "application/octet-stream" }));
+                const url = URL.createObjectURL(new Blob([buffer], { type: "application/octet-stream" }));
+                link.href = url;
                 link.download = filename;
                 link.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
             }
+        } catch (error) {
+            showAlert("Export blocked", error.message);
         }
+    }
 
     let clearSessionFlag = false;
     function clearLocalStorageAndReload() {
         clearSessionFlag = true;
-        localStorage.clear();
-        sessionStorage.clear();
+        for (const key of [sessionKey, "protobufData", "fileName"]) localStorage.removeItem(key);
         location.reload();
     }
 
     function saveToLocalStorage() {
-        if (clearSessionFlag) { clearSessionFlag = false; return; }
-        const compressedBlob = recompileProtobuf();
-        const reader = new FileReader();
-        reader.onloadend = function() {
-            const base64String = reader.result.split(',')[1];
-            localStorage.setItem('protobufData', base64String);
-        };
-        reader.readAsDataURL(compressedBlob);
-        localStorage.setItem('fileName', originalFilename);
-    }
-
-    function loadFromLocalStorage() {
+        if (clearSessionFlag || !decodedData) return;
         try {
-            const base64String = localStorage.getItem('protobufData');
-            const fileName = localStorage.getItem('fileName');
-            if (!base64String) return;
-            const binaryString = atob(base64String);
-            const binaryArray = new Uint8Array(binaryString.length);
-            for (let i = 0; i < binaryString.length; i++) binaryArray[i] = binaryString.charCodeAt(i);
-            originalFilename = fileName;
-            document.getElementById("filenameInput").value = originalFilename || "default_filename";
-            const decodedMessage = UeCaps.decode(binaryArray);
-            decodedData = UeCaps.toObject(decodedMessage, { defaults: true });
-            processDecodedMessage(decodedData);
-
-            // Add this line: so the Batch Gen button also shows when restoring from cache
-            document.getElementById("batchGenBtn").style.display = "block";
-
-            generateTable(decodedData);
+            const unchanged = originalBinary && stableJson(decodedData) === originalModel;
+            const draft = unchanged ? originalBinary : UeCaps.encode(UeCaps.fromObject(decodedData)).finish();
+            const masks = bitMaskBackup ? decodedData.ComboGroups.map(({ combo }) =>
+                combo.map(item => bitMaskBackup.has(item) ? bitMaskBackup.get(item) : null)) : null;
+            localStorage.setItem(sessionKey, JSON.stringify({
+                filename: originalFilename, draft: bytesToBase64(draft), unchanged: Boolean(unchanged),
+                original: !unchanged && originalBinary ? bytesToBase64(originalBinary) : null,
+                masks, integrityBackup
+            }));
         } catch (error) {
-            console.error("Local storage load failed:", error);
+            console.error("Unable to save the editor session:", error);
         }
     }
 
-    // Logic executed when clicking the restore progress button
     function restoreSession() {
-        document.getElementById('welcomeScreen').style.display = 'none';
-        document.getElementById('mainUI').style.display = 'block';
-        loadFromLocalStorage();
+        try {
+            const stored = localStorage.getItem(sessionKey);
+            const saved = stored ? JSON.parse(stored) : {
+                draft: localStorage.getItem("protobufData"), filename: localStorage.getItem("fileName")
+            };
+            if (!saved.draft) return;
+            ++importRequest;
+            const bytes = decodeBase64ToBytes(saved.draft);
+            const original = saved.unchanged ? bytes : saved.original ? decodeBase64ToBytes(saved.original) : null;
+            openEditor(bytes, saved.filename, original);
+            if (saved.masks) {
+                bitMaskBackup = new Map();
+                decodedData.ComboGroups.forEach((group, gi) => {
+                    group.combo.forEach((combo, ci) => {
+                        const value = saved.masks[gi]?.[ci];
+                        if (value != null) bitMaskBackup.set(combo, value);
+                    });
+                });
+            }
+            integrityBackup = saved.integrityBackup;
+            generateTable(decodedData);
+        } catch (error) {
+            showAlert("Session could not be restored", error.message);
+        }
     }
 
-    window.addEventListener('beforeunload', function() { if (!clearSessionFlag) saveToLocalStorage(); });
-
-    window.addEventListener('load', function() {
-        // Cancel auto-load on page load, instead check for cache and show restore button if exists
-        if (localStorage.getItem('protobufData')) {
-            document.getElementById('welcomeRestoreBtn').style.display = 'block';
+    window.addEventListener("pagehide", saveToLocalStorage);
+    document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") saveToLocalStorage();
+    });
+    window.addEventListener("load", () => {
+        if (localStorage.getItem(sessionKey) || localStorage.getItem("protobufData")) {
+            document.getElementById("welcomeRestoreBtn").style.display = "block";
         }
     });
 
@@ -1536,12 +1712,23 @@
     }
 
 async function createZipWithSubdirectories() {
+            if (!decodedData || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(originalFilename || "")) {
+                showAlert("Invalid module filename", "Use only letters, numbers, underscores, dots or hyphens.");
+                return false;
+            }
+            let compiled;
+            try {
+                compiled = compileBinary();
+            } catch (error) {
+                showAlert("Export blocked", error.message);
+                return false;
+            }
             let curr_time = getFormattedDate();
             const zip = new JSZip();
             const folder1 = zip.folder("META-INF/com/google/android");
             const folder2 = zip.folder("system/vendor/firmware/uecapconfig");
             const sampleBase64 = "IyEvc2Jpbi9zaAoKIyMjIyMjIyMjIyMjIyMjIyMKIyBJbml0aWFsaXphdGlvbgojIyMjIyMjIyMjIyMjIyMjIwoKdW1hc2sgMDIyCgojIGVjaG8gYmVmb3JlIGxvYWRpbmcgdXRpbF9mdW5jdGlvbnMKdWlfcHJpbnQoKSB7IGVjaG8gIiQxIjsgfQoKcmVxdWlyZV9uZXdfbWFnaXNrKCkgewogIHVpX3ByaW50ICIqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqIgogIHVpX3ByaW50ICIgUGxlYXNlIGluc3RhbGwgTWFnaXNrIHYyMC40KyEgIgogIHVpX3ByaW50ICIqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqIgogIGV4aXQgMQp9CgojIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjCiMgTG9hZCB1dGlsX2Z1bmN0aW9ucy5zaAojIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjCgpPVVRGRD0kMgpaSVBGSUxFPSQzCgptb3VudCAvZGF0YSAyPi9kZXYvbnVsbAoKWyAtZiAvZGF0YS9hZGIvbWFnaXNrL3V0aWxfZnVuY3Rpb25zLnNoIF0gfHwgcmVxdWlyZV9uZXdfbWFnaXNrCi4gL2RhdGEvYWRiL21hZ2lzay91dGlsX2Z1bmN0aW9ucy5zaApbICRNQUdJU0tfVkVSX0NPREUgLWx0IDIwNDAwIF0gJiYgcmVxdWlyZV9uZXdfbWFnaXNrCgppbnN0YWxsX21vZHVsZQpleGl0IDAK";
-            const customizesh_file = `set_perm_recursive $MODPATH 0 0 0755 0644\nchcon u:object_r:vendor_fw_file:s0 $MODPATH/system/vendor/firmware/uecapconfig/${originalFilename}.binarypb`;
+            const customizesh_file = `set_perm_recursive "$MODPATH" 0 0 0755 0644\nchcon u:object_r:vendor_fw_file:s0 "$MODPATH/system/vendor/firmware/uecapconfig/${originalFilename}.binarypb"`;
             const moduleprop_file = `id=PixelUecap\nname=Pixel Uecapa mod\nversion=${curr_time}\nversionCode=${(Date.now()).toString().slice(9)}\nauthor=pixel-pb\ndescription=Replaces ${originalFilename}. Generated with nxij.github.io/pixel-pb.`;
             const binaryData = atob(sampleBase64);
             const bytes = new Uint8Array(binaryData.length);
@@ -1551,7 +1738,7 @@ async function createZipWithSubdirectories() {
             zip.file("module.prop", moduleprop_file, { unixPermissions: "644" });
             folder1.file("update-binary", bytes, { binary: true, unixPermissions: "644" });
             folder1.file("updater-script", "#MAGISK", { unixPermissions: "644" });
-            folder2.file(`${originalFilename}.binarypb`, recompileProtobuf(), { unixPermissions: "644" });
+            folder2.file(`${originalFilename}.binarypb`, compiled, { unixPermissions: "644" });
 
             try {
                 const filename = `${originalFilename}-${curr_time}.zip`;
@@ -1572,7 +1759,10 @@ async function createZipWithSubdirectories() {
                     URL.revokeObjectURL(url);
                 }
                 return true;
-            } catch (error) { return false; }
+            } catch (error) {
+                showAlert("ZIP export failed", error.message);
+                return false;
+            }
         }
 
         /* ==========================================
@@ -1590,7 +1780,54 @@ async function createZipWithSubdirectories() {
         /* ==========================================
            2. Batch generation window and algorithm (Ported from Python)
            ========================================== */
-        let nrIndexCache = {}; // Cache user-entered DL/UL Index for each band
+        let nrIndexCache = {};
+        let batchHeaderTemplate = null;
+        const batchHeaderFields = {
+            bcsNr: "batchBcsNr", bcsIntraEndc: "batchBcsIntra", bcsEutra: "batchBcsEutra",
+            powerClass: "batchPowerC", intraBandEnDcSupport: "batchIntraEndc"
+        };
+
+        function resetBatchHeader() {
+            batchHeaderTemplate = null;
+            const defaults = ["0,1,2", "", "0,1,2,3", "0", "0"];
+            Object.values(batchHeaderFields).forEach((id, index) => {
+                document.getElementById(id).value = defaults[index];
+            });
+            document.getElementById("batchHeaderSource").textContent = "";
+        }
+
+        function useBatchHeader(groupIndex, comboIndex) {
+            const group = decodedData.ComboGroups[groupIndex];
+            const { cc, bitMask } = group.combo[comboIndex];
+            const header = { ...group.comboHeader };
+            const form = {};
+            for (const [field, id] of Object.entries(batchHeaderFields)) {
+                const input = document.getElementById(id);
+                input.value = field.startsWith("bcs") ? parseBcs(header[field]).toString() : String(header[field] ?? 0);
+                form[field] = input.value;
+            }
+            batchHeaderTemplate = { header, form, bitMask };
+            document.getElementById("batchHeaderSource").textContent =
+                `Header and BitMask from ${cc.map(item => bandParseInt(item.bwClassDL, item.band)).join("+")}`;
+            openBatchModal();
+        }
+
+        function readBatchHeader() {
+            const header = {};
+            for (const [field, id] of Object.entries(batchHeaderFields)) {
+                const input = document.getElementById(id).value;
+                if (batchHeaderTemplate?.form[field] === input) {
+                    if (Object.hasOwn(batchHeaderTemplate.header, field)) header[field] = batchHeaderTemplate.header[field];
+                    continue;
+                }
+                header[field] = field.startsWith("bcs") ? stringToBcs(input) : (parseInt(input, 10) || 0);
+            }
+            return header;
+        }
+
+        function comboFingerprint(header, combo) {
+            return stableJson({ header, combo });
+        }
 
         function openBatchModal() {
             let modal = document.getElementById('batchGenModal');
@@ -1599,46 +1836,43 @@ async function createZipWithSubdirectories() {
         }
         function closeBatchModal() { document.getElementById('batchGenModal').style.display = 'none'; }
 
-        // 3GPP Bandwidth Class to Max Carrier Count
-        function bwClassLetterToCc(letter) {
-            if (!letter) return 1;
-            const map = { 'A': 1, 'B': 2, 'C': 2, 'D': 3, 'E': 4, 'F': 5, 'G': 6, 'H': 7, 'I': 8 };
-            return map[letter.toUpperCase()] || 1;
+        const mmWaveBands = new Set([10257, 10258, 10259, 10260, 10261, 10262, 10263]);
+
+        function batchMaxCarrierCount(band, bwClass, feature) {
+            if (bwClass === 1) return 1;
+            if (mmWaveBands.has(band)) {
+                if (!feature || Number(feature.maxScs) < 4) return 0;
+                return bwClass - (Number(feature.maxBw) >= 200 ? 2 : 5);
+            }
+            return bwClass === 2 ? 2 : bwClass - 1;
         }
 
         // Parse strings like b3+b7C+b8A+n78C or comma-separated values
         function parseBandPool(inputStr) {
             if (!inputStr) return [];
             let tokens = inputStr.split(/[+,\s;]+/).map(t => t.trim()).filter(Boolean);
-            let result = [];
+            const occurrences = new Map();
+            return tokens.map(token => {
+                const match = /^([bn]?)([1-9]\d{0,4})(?:([a-m])|:([1-8]))?$/i.exec(token);
+                if (!match) return { token };
+                const [, prefix, digits, letter, count] = match;
+                const band = Number(digits) + (prefix.toLowerCase() === "n" ? 10000 : 0);
+                if (band === 10000 || (prefix && Number(digits) >= 10000)) return { token };
+                const occurrence = (occurrences.get(band) || 0) + 1;
+                occurrences.set(band, occurrence);
+                return { token, band, key: `${band}-${occurrence}`, occurrence,
+                    bwClass: letter ? letter.toUpperCase().charCodeAt(0) - 64 : 1,
+                    maxCc: count ? Number(count) : undefined };
+            });
+        }
 
-            for (let t of tokens) {
-                // Compatible with : syntax (e.g. 3:2)
-                if (t.includes(':')) {
-                    let [bPart, ccPart] = t.split(':');
-                    let bInfo = bandParseStr(bPart);
-                    if (bInfo.band > 0) result.push({ band: bInfo.band, maxCc: parseInt(ccPart) || 1 });
-                    continue;
-                }
-
-                let isNr = t.toLowerCase().startsWith('n');
-                let digits = t.match(/\d+/);
-                if (!digits) continue;
-                let bandNum = parseInt(digits[0]);
-                if (isNr || bandNum > 10000) {
-                    if (bandNum < 10000) bandNum += 10000;
-                }
-
-                // Extract trailing A/B/C/D/E class
-                let trailingLetter = t.match(/[a-zA-Z]$/);
-                let letter = trailingLetter ? trailingLetter[0].toUpperCase() : 'A';
-                let maxCc = bwClassLetterToCc(letter);
-
-                result.push({ band: bandNum, maxCc });
-            }
-
-            // Remove Map deduplication, allowing b7+b7 to produce two independent {band: 7, maxCc: 1} objects (i.e. 7A+7A)
-            return result;
+        function readBatchNrRow(row) {
+            const read = (name, fallback) => {
+                const value = row.querySelector(name)?.value;
+                return value === "" || value === undefined ? fallback : Number(value);
+            };
+            return { dl: read(".nr-dl-idx", 1), ulNsa: read(".nr-ul-nsa-idx", 1),
+                ulSa: read(".nr-ul-sa-idx", 1), ulCc: read(".nr-ul-cc", 1) };
         }
 
         // Dynamically render DL / UL Index inputs for NR bands when input bands change
@@ -1648,13 +1882,7 @@ async function createZipWithSubdirectories() {
 
             // Cache current values to prevent clearing on re-render
             container.querySelectorAll('.nr-band-row').forEach(row => {
-                let b = row.dataset.band;
-                let dl = row.querySelector('.nr-dl-idx')?.value;
-                let ulNsa = row.querySelector('.nr-ul-nsa-idx')?.value;
-                let ulSa = row.querySelector('.nr-ul-sa-idx')?.value;
-                if (dl !== undefined && ulNsa !== undefined && ulSa !== undefined) {
-                    nrIndexCache[b] = { dl: parseInt(dl) || 1, ulNsa: parseInt(ulNsa) || 1, ulSa: parseInt(ulSa) || 1 };
-                }
+                nrIndexCache[row.dataset.key] = readBatchNrRow(row);
             });
 
             let bands = parseBandPool(document.getElementById('batchBands').value);
@@ -1668,10 +1896,10 @@ async function createZipWithSubdirectories() {
             let html = '';
             for (let item of nrBands) {
                 let b = item.band;
-                let bName = 'n' + (b - 10000);
-                let saved = nrIndexCache[b] || { dl: 1, ulNsa: 1, ulSa: 1 };
+                const bName = 'n' + (b - 10000) + (item.occurrence > 1 ? ` #${item.occurrence}` : "");
+                const saved = nrIndexCache[item.key] || { dl: 1, ulNsa: 1, ulSa: 1, ulCc: 1 };
                 html += `
-                <div class="nr-band-row" data-band="${b}" style="display: flex; align-items: center; justify-content: space-between; background-color: var(--md-surface); padding: 6px 10px; border-radius: 8px; border: 1px solid var(--md-outline);">
+                <div class="nr-band-row" data-key="${item.key}" style="display: flex; align-items: center; justify-content: space-between; background-color: var(--md-surface); padding: 6px 10px; border-radius: 8px; border: 1px solid var(--md-outline);">
                     <span style="font-weight: bold; min-width: 48px; color: var(--md-primary); font-size: 13px;">${bName}</span>
                     <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
                         <label style="display: flex; align-items: center; gap: 4px; font-size: 11px;">
@@ -1685,6 +1913,10 @@ async function createZipWithSubdirectories() {
                         <label style="display: flex; align-items: center; gap: 4px; font-size: 11px;">
                             <span>SA UL:</span>
                             <input type="number" class="nr-ul-sa-idx" value="${saved.ulSa}" min="0" max="255" style="width: 42px !important; height: 26px !important; padding: 2px 4px; text-align: center;">
+                        </label>
+                        <label style="display: flex; align-items: center; gap: 4px; font-size: 11px;">
+                            <span>UL CCs:</span>
+                            <input type="number" class="nr-ul-cc" value="${saved.ulCc}" min="1" max="8" style="width: 42px !important; height: 26px !important; padding: 2px 4px; text-align: center;">
                         </label>
                     </div>
                 </div>`;
@@ -1722,29 +1954,56 @@ async function createZipWithSubdirectories() {
 
             let bandDefs = parseBandPool(document.getElementById("batchBands").value);
             if (bandDefs.length === 0) { showAlert("Invalid Input", "Please enter at least one valid band!"); return; }
+            const invalidBand = bandDefs.find(item => !item.band);
+            if (invalidBand) {
+                showAlert("Invalid Band", `Check the band or bandwidth class: ${invalidBand.token}`);
+                return;
+            }
 
-            let maxTotal = parseInt(document.getElementById("batchMaxBands").value) || 4;
-            let maxLteCc = parseInt(document.getElementById("batchMaxLteCc").value) || 5;
-            let maxNrCc = parseInt(document.getElementById("batchMaxNrCc").value) || 5;
+            const maxTotal = Number(document.getElementById("batchMaxBands").value);
+            const maxLteCc = Number(document.getElementById("batchMaxLteCc").value);
+            const maxNrCc = Number(document.getElementById("batchMaxNrCc").value);
+            if (![maxTotal, maxLteCc, maxNrCc].every(Number.isInteger) ||
+                maxTotal < 1 || maxTotal > 8 || maxLteCc < 1 || maxLteCc > 8 || maxNrCc < 1 || maxNrCc > 16) {
+                showAlert("Invalid Limits", "Check Max Bands, Max LTE CC and Max NR CC.");
+                return;
+            }
             let anchorsInput = document.getElementById("batchAnchors").value.split(',').map(b => parseInt(b.trim().replace(/^[bBnN]/i, ''))).filter(b => !isNaN(b));
             let lteMimo = parseInt(document.getElementById("batchLteMimo").value) || 2;
+            const lteUlMimo = Number(document.getElementById("batchLteUlMimo").value);
 
             // Extract Feature Index specific to each NR band
-            let nrIndices = {};
-            document.querySelectorAll('.nr-band-row').forEach(row => {
-                let b = parseInt(row.dataset.band);
-                let dl = parseInt(row.querySelector('.nr-dl-idx')?.value) || 1;
-                let ulNsa = parseInt(row.querySelector('.nr-ul-nsa-idx')?.value) || 1;
-                let ulSa = parseInt(row.querySelector('.nr-ul-sa-idx')?.value) || 1;
-                nrIndices[b] = { dl, ulNsa, ulSa };
-                nrIndexCache[b] = { dl, ulNsa, ulSa };
-            });
+            const nrIndices = new Map(Array.from(document.querySelectorAll('.nr-band-row'),
+                row => [row.dataset.key, readBatchNrRow(row)]));
+            const validId = (id, list, min) =>
+                Number.isInteger(id) && id >= min && id <= 255 && (id === 0 || Boolean(list?.[id - 1]));
+            for (const item of bandDefs) {
+                const nr = item.band > 10000;
+                const settings = nrIndices.get(item.key);
+                if (nr && (!settings ||
+                    !validId(settings.dl, decodedData.dlFeaturePerCCList, 1) ||
+                    !validId(settings.ulNsa, decodedData.ulFeaturePerCCList, 0) ||
+                    !validId(settings.ulSa, decodedData.ulFeaturePerCCList, 0) ||
+                    !Number.isInteger(settings.ulCc) || settings.ulCc < 1 || settings.ulCc > 8)) {
+                    showAlert("Invalid Feature Settings", `${item.token}: select existing Feature IDs and 1–8 UL CCs. UL ID 0 disables UL.`);
+                    return;
+                }
+                const feature = nr ? decodedData.dlFeaturePerCCList[settings.dl - 1] : undefined;
+                const maxCc = item.maxCc ?? batchMaxCarrierCount(item.band, item.bwClass, feature);
+                if (maxCc < 1 || maxCc > 8 || (nr && mmWaveBands.has(item.band) && !(Number(feature.maxScs) >= 4))) {
+                    showAlert("Invalid Bandwidth Class", `${item.token}: check the class and DL Feature ID for this band.`);
+                    return;
+                }
+                if (nr && item.maxCc === undefined && item.bwClass > 1 &&
+                    calculateNrBandwidthClass(Array(maxCc).fill(settings.dl), decodedData.dlFeaturePerCCList) !== item.bwClass) {
+                    showAlert("Class and DL Feature ID do not match", `${item.token}: choose a DL Feature ID that matches this class, or specify a carrier count such as n78:2.`);
+                    return;
+                }
+                item.maxCc = maxCc;
+                if (nr) nrIndexCache[item.key] = settings;
+            }
 
-            let headerBcsNr = stringToBcs(document.getElementById("batchBcsNr").value);
-            let headerBcsIntra = stringToBcs(document.getElementById("batchBcsIntra").value);
-            let headerBcsEutra = stringToBcs(document.getElementById("batchBcsEutra").value);
-            let headerPowerC = parseInt(document.getElementById("batchPowerC").value) || 0;
-            let headerIntraEndc = parseInt(document.getElementById("batchIntraEndc").value) || 0;
+            const batchHeader = readBatchHeader();
 
             let allowConflict = document.getElementById("batchAllowConflict").checked;
             let restrictUl = document.getElementById("batchRestrictUl").checked;
@@ -1756,7 +2015,9 @@ async function createZipWithSubdirectories() {
 
             const conflictPairs = [[1, 10001], [3, 10003], [7, 10007], [8, 10008], [28, 10028], [40, 10040], [41, 10041], [78, 10078], [42, 10078], [42, 10077]];
             let newGroups = [];
-            let comboFingerprints = new Set();
+            const comboFingerprints = new Set(decodedData.ComboGroups.flatMap(group =>
+                group.combo.map(combo => comboFingerprint(group.comboHeader, combo))));
+            let duplicates = 0;
 
             for (let r = 1; r <= Math.min(maxTotal, bandDefs.length); r++) {
                 let combs = getCombinations(bandDefs, r);
@@ -1772,7 +2033,7 @@ async function createZipWithSubdirectories() {
                     nrBands.sort((a, b) => a.band - b.band);
                     comb = lteBands.concat(nrBands);
 
-                    let mmwBands = nrBands.filter(d => [10257, 10258, 10260, 10261].includes(d.band));
+                    let mmwBands = nrBands.filter(d => mmWaveBands.has(d.band));
                     if (mmwBands.length > 1) continue;
 
                     if (!allowConflict) {
@@ -1784,38 +2045,32 @@ async function createZipWithSubdirectories() {
                         if (conflict) continue;
                     }
 
-                    if (lteBands.length > 0 && anchorsInput.length > 0) {
-                        let hasAnchor = lteBands.some(d => anchorsInput.includes(d.band));
-                        if (!hasAnchor) continue;
-                    }
+                    const isNsa = lteBands.length > 0;
+                    const anchor = anchorsInput.find(band => lteBands.some(entry => entry.band === band));
+                    if (isNsa && anchorsInput.length && anchor === undefined) continue;
+                    const ulLteIdx = isNsa ? lteBands.findIndex(entry => entry.band === (anchor ?? lteBands[0].band)) : -1;
 
                     // 2. Find all candidate combinations that can be assigned NR UL (supports both single carrier and ULCA bi-directional generation)
                     let enableUlCa = document.getElementById("batchUlCa").checked;
                     let ulConfigurations = []; // Stores array containing UL indices, e.g. [[2], [3], [2, 3]]
 
-                    if (nrBands.length > 0) {
+                    if (restrictUl) {
+                        const eligible = comb.flatMap((item, index) => {
+                            const settings = nrIndices.get(item.key);
+                            return settings?.[isNsa ? "ulNsa" : "ulSa"] > 0 ? [index] : [];
+                        });
                         let singleUlIndices = [];
                         if (filterPrimary && primaryBands.length > 0) {
-                            // If optimization is enabled and there are matching primary bands, mark all matching primary bands as single UL candidates
-                            for (let i = 0; i < comb.length; i++) {
-                                if (comb[i].band > 10000 && primaryBands.includes(comb[i].band)) {
-                                    singleUlIndices.push(i);
-                                }
-                            }
+                            singleUlIndices = eligible.filter(index => primaryBands.includes(comb[index].band));
                         }
-                        // If optimization is not enabled, or if there are no primary bands in current combo, default to using the first NR band as single UL
-                        if (singleUlIndices.length === 0) {
-                            singleUlIndices.push(comb.findIndex(d => d.band > 10000));
-                        }
-
-                        // Ensure all independent "single-carrier UL" configurations are added first so that single-carrier upload combos always exist
-                        singleUlIndices.forEach(idx => ulConfigurations.push([idx]));
+                        if (singleUlIndices.length === 0 && eligible.length) singleUlIndices.push(eligible[0]);
+                        ulConfigurations.push(...(singleUlIndices.length ? singleUlIndices.map(idx => [idx]) : [[]]));
 
                         // Generate ULCA combinations under SA (when there are no LTE bands in the combo and at least two NR bands)
                         if (enableUlCa && lteBands.length === 0 && nrBands.length >= 2) {
                             let nrIndicesInComb = [];
                             for (let i = 0; i < comb.length; i++) {
-                                if (comb[i].band > 10000) nrIndicesInComb.push(i);
+                                if (nrIndices.get(comb[i].key)?.ulNsa > 0) nrIndicesInComb.push(i);
                             }
                             // Pairwise matching, push dual upload (2CC ULCA) candidate index arrays into generation queue
                             for (let i = 0; i < nrIndicesInComb.length; i++) {
@@ -1825,7 +2080,7 @@ async function createZipWithSubdirectories() {
                             }
                         }
                     } else {
-                        ulConfigurations.push([-1]);
+                        ulConfigurations.push([]);
                     }
 
                     // Generate an independent combination for each candidate UL assignment array
@@ -1844,18 +2099,12 @@ async function createZipWithSubdirectories() {
                             if (totalLteCc > maxLteCc || totalNrCc > maxNrCc) continue;
 
                             let comboGroup = {
-                                comboHeader: {
-                                    bcsNr: headerBcsNr,
-                                    bcsIntraEndc: headerBcsIntra,
-                                    bcsEutra: headerBcsEutra,
-                                    powerClass: headerPowerC,
-                                    intraBandEnDcSupport: headerIntraEndc
-                                },
-                                combo: [{ cc: [], bitMask: 0 }]
+                                comboHeader: { ...batchHeader },
+                                combo: [{ cc: [] }]
                             };
+                            const bitMask = batchHeaderTemplate ? batchHeaderTemplate.bitMask : 0;
+                            if (bitMask !== undefined) comboGroup.combo[0].bitMask = bitMask;
 
-                            let ulLteIdx = lteBands.length > 0 ? 0 : -1;
-                            let isNsa = lteBands.length > 0;
                             let isUlCaCombo = currentUlNrIndices.length > 1;
 
                             for (let i = 0; i < comb.length; i++) {
@@ -1869,35 +2118,30 @@ async function createZipWithSubdirectories() {
                                 let ccItem = { band: b, dlFeatureIndex: 0, ulFeatureIndex: 0 };
 
                                 if (isLTE) {
-                                    ccItem.bwClassDL = {1:1, 2:3, 3:4, 4:5, 5:6}[ccCount] || ccCount;
-                                    ccItem.bwClassUL = hasUl ? 1 : 0;
+                                    if (ccCount === 2 && comb[i].bwClass === 3) ccItem.bwClassDL = 3;
                                     ccItem.dlFeatureIndex = parseLteFeatureIndex({ mimo: lteMimo, count: ccCount, ran: 1 }).FeatureIndex;
-                                    ccItem.ulFeatureIndex = hasUl ? parseLteFeatureIndex({ mimo: 1, count: 1, ran: 2 }).FeatureIndex : 0;
+                                    ccItem.ulFeatureIndex = hasUl ? lteUlMimo : 0;
                                     ccItem.dlFeaturePerCCIds = new Uint8Array(Array(ccCount).fill(0));
                                     if (hasUl) ccItem.ulFeaturePerCCIds = new Uint8Array([0]);
                                     updateDependentValues(ccItem, 1);
                                 } else {
-                                    let dlIdx = nrIndices[b]?.dl || 1;
-
-                                    // Apply corresponding UL Index based on scenario:
-                                    // 1. NSA combo: Use NSA
-                                    // 2. Under SA but belonging to extra generated ULCA dual uplink branch: Use NSA
-                                    // 3. Regular SA single uplink branch: Use SA
-                                    let ulIdx = isNsa ? (nrIndices[b]?.ulNsa || 1) :
-                                                (isUlCaCombo ? (nrIndices[b]?.ulNsa || 1) : (nrIndices[b]?.ulSa || 1));
-
-                                    ccItem.dlFeaturePerCCIds = new Uint8Array(Array(ccCount).fill(dlIdx));
-                                    if (hasUl) ccItem.ulFeaturePerCCIds = new Uint8Array([ulIdx]);
+                                    const settings = nrIndices.get(comb[i].key);
+                                    const ulIdx = isNsa || isUlCaCombo ? settings.ulNsa : settings.ulSa;
+                                    ccItem.dlFeaturePerCCIds = new Uint8Array(ccCount).fill(settings.dl);
+                                    if (hasUl && ulIdx > 0) {
+                                        ccItem.ulFeaturePerCCIds = new Uint8Array(Math.min(settings.ulCc, ccCount)).fill(ulIdx);
+                                    }
                                     updateDependentValues(ccItem, 0);
                                 }
                                 comboGroup.combo[0].cc.push(ccItem);
                             }
 
-                            // Fingerprint filtering: Since one has n78 with UL and another has n79 with UL, their fingerprints are different, and both will be successfully retained
-                            let fingerprint = comboGroup.combo[0].cc.map(c => `${c.band}:${c.bwClassDL}:${c.dlFeatureIndex}:${c.ulFeatureIndex}`).join('|');
+                            const fingerprint = comboFingerprint(comboGroup.comboHeader, comboGroup.combo[0]);
                             if (!comboFingerprints.has(fingerprint)) {
                                 comboFingerprints.add(fingerprint);
                                 newGroups.push(comboGroup);
+                            } else {
+                                duplicates++;
                             }
                         }
                     }
@@ -1908,7 +2152,9 @@ async function createZipWithSubdirectories() {
                 decodedData.ComboGroups = newGroups.concat(decodedData.ComboGroups || []);
                 generateTable(decodedData);
                 closeBatchModal();
-                showAlert("Batch Gen", `Successfully generated ${newGroups.length} combinations!`);
+                showAlert("Batch Gen", `Added ${newGroups.length} combinations. Skipped ${duplicates} duplicates.`);
+            } else if (duplicates) {
+                showAlert("Batch Gen", "All generated combinations already exist.");
             } else {
                 showAlert("Batch Gen", "No combinations generated due to constraints.");
             }
@@ -2018,13 +2264,13 @@ async function createZipWithSubdirectories() {
                 </div>
                 <div class="form-col">
                     <span class="form-label">Max NR CC:</span>
-                    <input type="number" id="batchMaxNrCc" value="5" min="1" max="8">
+                    <input type="number" id="batchMaxNrCc" value="5" min="1" max="16">
                 </div>
             </div>
 
             <!-- Row 3: Anchors -->
             <div class="form-group">
-                <span class="form-label">NSA Anchors (Optional LTE Bands):</span>
+                <span class="form-label">NSA LTE Anchors (priority order):</span>
                 <input type="text" id="batchAnchors" placeholder="e.g. 1, 3, 7" style="width: 100%;">
             </div>
 
@@ -2034,13 +2280,21 @@ async function createZipWithSubdirectories() {
                     <label style="display: flex; align-items: center; gap: 8px; font-size: 11px;">
                         <span class="form-label" style="margin: 0;">LTE DL MIMO:</span>
                         <select id="batchLteMimo" style="width: 90px !important; height: 28px !important;">
-                            <option value="2">4x4 (2)</option>
-                            <option value="1">2x2 (1)</option>
+                            <option value="2">4x4</option>
+                            <option value="1">2x2</option>
+                        </select>
+                    </label>
+                    <label style="display: flex; align-items: center; gap: 8px; font-size: 11px;">
+                        <span class="form-label" style="margin: 0;">LTE UL MIMO:</span>
+                        <select id="batchLteUlMimo" style="width: 90px !important; height: 28px !important;">
+                            <option value="2">1x1</option>
+                            <option value="1">2x2</option>
                         </select>
                     </label>
                 </div>
                 <div style="border-top: 1px dashed var(--md-outline); padding-top: 6px; width: 100%;">
                     <span class="form-label" style="font-weight: 600; color: var(--md-primary);">NR Band Feature Index Configuration:</span>
+                    <p style="font-size: 10px; color: var(--md-on-surface-variant); margin: 4px 0;">UL ID 0 disables UL for that entry. Raise Max NR CC for wider FR2 combinations.</p>
                     <div id="batchNrIndicesList" style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px;">
                         <span style="font-size: 11px; color: var(--md-on-surface-variant);">Please enter NR bands above (e.g. n78C, n1A).</span>
                     </div>
@@ -2048,6 +2302,10 @@ async function createZipWithSubdirectories() {
             </div>
 
             <!-- Row 5: Headers -->
+            <div class="form-row">
+                <span id="batchHeaderSource" class="form-label"></span>
+                <button type="button" class="btn-copy" onclick="resetBatchHeader()">Reset Header</button>
+            </div>
             <div class="form-card">
                 <div class="form-col"><span class="form-label">bcsNr:</span><input type="text" id="batchBcsNr" value="0,1,2"></div>
                 <div class="form-col"><span class="form-label">bcsIntra:</span><input type="text" id="batchBcsIntra" value=""></div>
@@ -2063,14 +2321,14 @@ async function createZipWithSubdirectories() {
             <div class="form-card" style="flex-direction: column; gap: 10px; padding: 12px;">
                 <div style="display: flex; align-items: center; justify-content: space-between; width: 100%;">
                     <label style="display:flex; align-items:center; gap:8px; font-size: 12px; font-weight: 600; color: var(--md-primary);">
-                        <input type="checkbox" id="batchFilterPrimary" style="width: 18px; height: 18px;"> Optimize for Primary NR Bands
+                        <input type="checkbox" id="batchFilterPrimary" style="width: 18px; height: 18px;"> Prefer Selected NR Bands for UL
                     </label>
                 </div>
                 <div id="primaryBandsContainer" style="width: 100%;">
-                    <span class="form-label">Preferred Primary NR Bands:</span>
+                    <span class="form-label">Preferred NR UL Bands:</span>
                     <input type="text" id="batchPrimaryBands" value="41, 77, 78, 79" placeholder="e.g. 41, 78" style="width: 100%; margin-top: 4px;">
                     <p style="font-size: 10px; color: var(--md-on-surface-variant); margin: 4px 0 0 0;">
-                        When enabled, primary bands will be prioritized as the first NR carrier. Pure coverage combos (e.g., n1+n28) are still allowed.
+                        Prefers these bands for NR uplink when UL is restricted. Other bands remain available.
                     </p>
                 </div>
                 <div style="border-top: 1px dashed var(--md-outline); padding-top: 8px; display: flex; flex-direction: column; gap: 8px;">
@@ -2078,7 +2336,7 @@ async function createZipWithSubdirectories() {
                         <input type="checkbox" id="batchAllowConflict"> Allow Conflicts (e.g. B3+n3)
                     </label>
                     <label style="display:flex; align-items:center; gap:8px; font-size: 11px;">
-                        <input type="checkbox" id="batchRestrictUl" checked> Restrict UL to Single Main Band
+                        <input type="checkbox" id="batchRestrictUl" checked> Restrict UL to One Band per RAT
                     </label>
                     <!-- Added ULCA option -->
                     <label style="display:flex; align-items:center; gap:8px; font-size: 11px;">
