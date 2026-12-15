@@ -723,7 +723,6 @@
             showAlert("Invalid band", "Enter a band such as b3, n78 or n257.");
         } else if (band !== previous.band) {
             cc[ccIndex] = { band, bwClassDL: 0, bwClassUL: 0, dlFeatureIndex: 0, ulFeatureIndex: 0 };
-            showAlert("Set new features", "The band changed. Configure its new DL and UL feature sets before exporting.");
         } else if (bwClassDL && bwClassDL !== previous.bwClassDL) {
             const lteTwoCc = band < 10000 && previous.dlFeaturePerCCIds?.length === 2;
             if (lteTwoCc && (bwClassDL === 3 || (bwClassDL === 2 && isAllowedLteClassB(previous)))) {
@@ -2046,9 +2045,12 @@ async function createZipWithSubdirectories() {
                     }
 
                     const isNsa = lteBands.length > 0;
-                    const anchor = anchorsInput.find(band => lteBands.some(entry => entry.band === band));
-                    if (isNsa && anchorsInput.length && anchor === undefined) continue;
-                    const ulLteIdx = isNsa ? lteBands.findIndex(entry => entry.band === (anchor ?? lteBands[0].band)) : -1;
+                    const candidateAnchorBands = new Set(anchorsInput.length ? anchorsInput : lteBands.map(entry => entry.band));
+                    const matchingAnchorIndices = Array.from(candidateAnchorBands, band =>
+                        lteBands.findIndex(entry => entry.band === band)).filter(index => index !== -1);
+                    if (isNsa && matchingAnchorIndices.length === 0) continue;
+                    // With unrestricted UL, the anchors still filter NSA combos but do not create variants.
+                    const ulLteIndices = isNsa && restrictUl ? matchingAnchorIndices : [-1];
 
                     // 2. Find all candidate combinations that can be assigned NR UL (supports both single carrier and ULCA bi-directional generation)
                     let enableUlCa = document.getElementById("batchUlCa").checked;
@@ -2083,10 +2085,12 @@ async function createZipWithSubdirectories() {
                         ulConfigurations.push([]);
                     }
 
-                    // Generate an independent combination for each candidate UL assignment array
-                    for (let currentUlNrIndices of ulConfigurations) {
-                        let ccOptions = comb.map(d => Array.from({length: d.maxCc}, (_, i) => i + 1));
-                        let ccProds = cartesianProduct(ccOptions);
+                    // Pair each eligible LTE anchor with every allowed NR UL configuration.
+                    const ulAssignments = ulLteIndices.flatMap(ulLteIdx =>
+                        ulConfigurations.map(currentUlNrIndices => ({ ulLteIdx, currentUlNrIndices })));
+                    const ccOptions = comb.map(d => Array.from({length: d.maxCc}, (_, i) => i + 1));
+                    const ccProds = cartesianProduct(ccOptions);
+                    for (const { ulLteIdx, currentUlNrIndices } of ulAssignments) {
 
                         for (let ccArr of ccProds) {
                             let totalLteCc = 0;
@@ -2112,7 +2116,7 @@ async function createZipWithSubdirectories() {
                                 let ccCount = ccArr[i];
                                 let isLTE = b < 10000;
 
-                                // Key point: Determine whether to attach UL to the band based on currentUlNrIndices assigned by outer loop
+                                // Apply this variant's LTE and NR uplink assignments.
                                 let hasUl = restrictUl ? (isLTE ? (i === ulLteIdx) : currentUlNrIndices.includes(i)) : true;
 
                                 let ccItem = { band: b, dlFeatureIndex: 0, ulFeatureIndex: 0 };
@@ -2270,8 +2274,9 @@ async function createZipWithSubdirectories() {
 
             <!-- Row 3: Anchors -->
             <div class="form-group">
-                <span class="form-label">NSA LTE Anchors (priority order):</span>
-                <input type="text" id="batchAnchors" placeholder="e.g. 1, 3, 7" style="width: 100%;">
+                <span class="form-label">NSA LTE Anchors:</span>
+                <input type="text" id="batchAnchors" placeholder="e.g. 1, 3, 7 (blank = all)" style="width: 100%;">
+                <p style="font-size: 10px; color: var(--md-on-surface-variant); margin: 4px 0 0;">With one UL band per RAT, each matching LTE anchor gets its own variant. Leave blank to use all LTE bands in the combination.</p>
             </div>
 
             <!-- Row 4: LTE MIMO & Dynamic NR Band Indices -->
